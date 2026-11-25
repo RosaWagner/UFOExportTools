@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
 __doc__ = """
 UFOs to Glyphspackage — bundled in UFO Export Tools.glyphsPlugin
-(File > UFO Export Tools > Glyphspackage Settings… > Build Glyphspackages).
+(File > UFO Export Tools > Build Glyphspackage…).
 Also runs as a plain script with the front document = a .designspace and DEFAULT_OPTIONS.
 
 Reads the UFOs listed in a designspace and merges them into Glyphs files:
 <Family>.glyphspackage and <Family>-Italic.glyphspackage (or one package if
-"split" is off), saved in the output folder (no default: the plugin
-window asks for one; as a plain script, a folder dialog does). The designspace file itself is only read.
+"split" is off), saved in the output folder (in the plugin: relative to the
+designspace folder, "./" by default; as a plain script, a folder dialog asks). The designspace file itself is only read.
 """
 
 import contextlib
@@ -156,11 +156,18 @@ def keep_ufo_positions(font, master_id, offsets, tolerance=0.5):
 
 
 def _read_external(obj):
+	"""External axis values in axis order. Glyphs 4 returns an ExternalAxesProxy,
+	which iterates like a list (it has no keys())."""
 	try:
 		vals = obj.externalAxesValues
-		if hasattr(vals, "values") and not isinstance(vals, (list, tuple)):
-			vals = [vals[k] for k in sorted(vals.keys())]
-		return [float(v) for v in vals]
+	except Exception:
+		return None
+	try:
+		return [float(v) for v in list(vals)]
+	except Exception:
+		pass
+	try:
+		return [float(vals[k]) for k in sorted(vals.keys())]
 	except Exception:
 		return None
 
@@ -209,7 +216,7 @@ def instance_is_italic(ds, inst):
 def style_linking(family, inst, inst_italic):
 	"""(isBold, isItalic, linkStyle) for a designspace instance.
 	From stylemapstylename / stylemapfamilyname when present: the link is the
-	style-map family minus the family name ("Martina Plantijn Light" -> "Light"),
+	style-map family minus the family name ("Family Light" -> "Light"),
 	or none (= Regular) when the style-map family is the family itself (Italic,
 	Bold, Bold Italic). Without style-map names, derived from the style name: Italic ->
 	the upright of the same weight, Bold / Bold Italic -> Regular."""

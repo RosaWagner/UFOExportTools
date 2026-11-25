@@ -1,6 +1,6 @@
 # encoding: utf-8
 """
-UFO Export Tools — Klim, Glyphs 4.2
+UFO Export Tools — Glyphs 4 plugin
 
 Menu File > UFO Export Tools:
 - Build Glyphspackage…: window with designspace, output folder (no default:
@@ -68,15 +68,16 @@ from GlyphsApp.plugins import GeneralPlugin
 # --- settings ---------------------------------------------------------------
 
 PLUGIN_NAME = "UFO Export Tools"
-DEFAULTS_PREFIX = "com.klim.UFOExportTools."
-OLD_DEFAULTS_PREFIX = "com.klim.NormalizeUFOExport."  # plugin's earlier name; settings are carried over
+DEFAULTS_PREFIX = "local.glyphsplugin.UFOExportTools."
+# earlier identifiers, newest first: their settings are copied over once
+OLD_DEFAULTS_PREFIXES = ("com.klim.UFOExportTools.", "com.klim.NormalizeUFOExport.")
 NORMALIZE_KEY = DEFAULTS_PREFIX + "enabled"
 FLOAT_PRECISION = 10      # ufonormalizer default
 WRITE_MOD_TIMES = False   # no org.unifiedfontobject.normalizer.modTimes in lib.plist
 CONVERT_NAMES = False     # Glyphspackage to UFO: keep glyph names, no production names
 # Export UFOs: "Decompose smart stuff" off. When on, Glyphs' UFO writer also writes the
-# inherited (propagated) anchors into every composite .glif (Georg Seifert / Rosalie,
-# 2026-10-30: 436 composites in Martina BlackItalic). File > Export > UFO uses the
+# inherited (propagated) anchors into every composite .glif (confirmed by Georg
+# Seifert). File > Export > UFO uses the
 # dialog's own checkbox.
 DECOMPOSE_SMART_STUFF = False
 
@@ -157,7 +158,7 @@ HOOKED_SELECTORS = [
 ]
 
 # Keep the original IMPs across plugin reloads, so we never wrap a wrapper.
-_ORIGINALS_KEY = "_klim_normalize_ufo_export_originals"
+_ORIGINALS_KEY = "_ufo_export_tools_originals"
 _state = threading.local()
 
 
@@ -166,14 +167,23 @@ def log(message):
 
 
 def migrateOldSettings():
-	"""Copy settings saved under the plugin's earlier name, once."""
-	suffixes = ["enabled", "settingsPanel"]
-	suffixes += ["keep." + name for name, _ in KEEPABLE_FILES]
-	suffixes += ["lib." + key for key, _, _ in LIB_PARAMETERS]
-	for suffix in suffixes:
-		old = Glyphs.defaults[OLD_DEFAULTS_PREFIX + suffix]
-		if old is not None and Glyphs.defaults[DEFAULTS_PREFIX + suffix] is None:
-			Glyphs.defaults[DEFAULTS_PREFIX + suffix] = old
+	"""Copy settings (and window positions) saved under the plugin's earlier
+	identifiers. A setting that already exists under the current one is kept."""
+	from Foundation import NSUserDefaults
+	defaults = NSUserDefaults.standardUserDefaults()
+	stored = defaults.dictionaryRepresentation()
+	frame = "NSWindow Frame "
+	for oldPrefix in OLD_DEFAULTS_PREFIXES:
+		for key in list(stored.keys()):
+			key = str(key)
+			if key.startswith(oldPrefix):
+				newKey = DEFAULTS_PREFIX + key[len(oldPrefix):]
+			elif key.startswith(frame + oldPrefix):
+				newKey = frame + DEFAULTS_PREFIX + key[len(frame + oldPrefix):]
+			else:
+				continue
+			if defaults.objectForKey_(newKey) is None:
+				defaults.setObject_forKey_(stored[key], newKey)
 
 
 def _loadNormalizer():
@@ -759,6 +769,38 @@ UFO_REPORT_KEY = DEFAULTS_PREFIX + "ufo.showReport"
 GP_OPTIONS = [DESIGNSPACE_OPTION] + [option for _, options in GP_SECTIONS for option in options]
 
 
+# Build Glyphspackage output folder: relative to the designspace folder ("./",
+# "./_no_git/", …; the same for every designspace) or an absolute path when the
+# chosen folder is outside the designspace folder.
+GP_OUTPUT_KEY = DEFAULTS_PREFIX + "gp.outputFolder"
+GP_OUTPUT_DEFAULT = "./"
+
+
+def outputFolderSetting():
+	return Glyphs.defaults[GP_OUTPUT_KEY] or GP_OUTPUT_DEFAULT
+
+
+def resolveOutputFolder(value, dsPath):
+	if os.path.isabs(value):
+		return value
+	if not dsPath:
+		return None
+	return os.path.normpath(os.path.join(os.path.dirname(dsPath), value))
+
+
+def outputFolderValue(path, dsPath):
+	"""Chosen folder -> stored value: "./sub/folder/" inside the designspace
+	folder, else the absolute path."""
+	path = os.path.normpath(path)
+	if dsPath:
+		base = os.path.normpath(os.path.dirname(dsPath))
+		if path == base:
+			return "./"
+		if path.startswith(base + os.sep):
+			return "./" + os.path.relpath(path, base).replace(os.sep, "/") + "/"
+	return path
+
+
 def gpKey(option):
 	return DEFAULTS_PREFIX + "gp." + option
 
@@ -792,11 +834,17 @@ def _isItalicPath(path):
 
 
 def findDesignspace(fontPath):
-	"""The .designspace next to the font file, or one folder up (packages live in _no_git/)."""
+	"""The .designspace next to the font file, or up to three folders up (the
+	build's output folder can be a subfolder of the designspace folder)."""
 	if not fontPath:
 		return None
-	folder = os.path.dirname(fontPath)
-	for candidate in (folder, os.path.dirname(folder)):
+	candidates = [os.path.dirname(fontPath)]
+	for _ in range(3):
+		parent = os.path.dirname(candidates[-1])
+		if parent == candidates[-1]:
+			break
+		candidates.append(parent)
+	for candidate in candidates:
 		try:
 			found = sorted(n for n in os.listdir(candidate) if n.lower().endswith(".designspace"))
 		except OSError:
@@ -1037,7 +1085,6 @@ class UFOExportTools(GeneralPlugin):
 		self.fields = {}
 		self.ufoFolders = {}   # font file path -> chosen UFO output folder
 		self.dsPath = Glyphs.defaults[DEFAULTS_PREFIX + "gp.designspace"]
-		self.gpFolder = None    # no default: chosen by the user (reset when the designspace changes)
 
 		# File > UFO Export Tools > …
 		submenu = NSMenu.alloc().initWithTitle_(PLUGIN_NAME)
@@ -1369,27 +1416,26 @@ class UFOExportTools(GeneralPlugin):
 			self.gpPanel = self.buildPanel("Build Glyphspackage", rows, DEFAULTS_PREFIX + "gpPanel")
 		front = Glyphs.font
 		if front is not None and (front.filepath or "").lower().endswith(".designspace"):
-			if front.filepath != self.dsPath:
-				self.gpFolder = None
 			self.dsPath = front.filepath
 		self.refreshGlyphspackageFields()
 		self.gpPanel.makeKeyAndOrderFront_(None)
 
 	@objc.python_method
 	def glyphspackageFolder(self):
-		return self.gpFolder or None
+		return resolveOutputFolder(outputFolderSetting(), self.dsPath)
 
 	@objc.python_method
 	def refreshGlyphspackageFields(self):
 		self.setField("designspace", self.dsPath)
-		self.setField("gpFolder", self.glyphspackageFolder())
+		self.setField("gpFolder", outputFolderSetting())
+		field = self.fields.get("gpFolder")
+		if field is not None:
+			field.setToolTip_(self.glyphspackageFolder() or "")
 		self.setField("glyphDataPath", glyphDataPath())
 
 	def chooseDesignspace_(self, sender):
 		path = choosePath("Designspace", self.dsPath, folder=False, fileTypes=["designspace"])
 		if path:
-			if path != self.dsPath:
-				self.gpFolder = None
 			self.dsPath = path
 			Glyphs.defaults[DEFAULTS_PREFIX + "gp.designspace"] = path
 		self.refreshGlyphspackageFields()
@@ -1406,9 +1452,12 @@ class UFOExportTools(GeneralPlugin):
 		self.refreshGlyphspackageFields()
 
 	def chooseGlyphspackageFolder_(self, sender):
-		path = choosePath("Output folder for the glyphspackages", self.glyphspackageFolder() or self.dsPath)
+		start = self.glyphspackageFolder()
+		if not (start and os.path.isdir(start)):
+			start = self.dsPath
+		path = choosePath("Output folder for the glyphspackages", start)
 		if path:
-			self.gpFolder = path
+			Glyphs.defaults[GP_OUTPUT_KEY] = outputFolderValue(path, self.dsPath)
 		self.refreshGlyphspackageFields()
 
 	def buildGlyphspackages_(self, sender):
