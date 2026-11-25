@@ -21,7 +21,7 @@ Requires Glyphs 4.0 or later. ufonormalizer is bundled (no install needed).
 
 ## Build Glyphspackage…
 
-Pick a `.designspace` (the front document is used if it is one) and an output folder (default: `_no_git` next to the designspace).
+Pick a `.designspace` (the front document is used if it is one) and an output folder. There is no default path: choose the output folder (and the GlyphData file, if you copy it) before building.
 
 | Section | Option | Default |
 |---|---|---|

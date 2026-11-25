@@ -3,8 +3,8 @@
 UFO Export Tools — Klim, Glyphs 4.2
 
 Menu File > UFO Export Tools:
-- Build Glyphspackage…: window with designspace, output folder (default _no_git
-  next to it) and options by section; the Build button runs the bundled
+- Build Glyphspackage…: window with designspace, output folder (no default:
+  choose one) and options by section; the Build button runs the bundled
   ufos_to_glyphspackage.py, then closes the window.
 - Export UFOs…: window with the output folder and what happens to every UFO Glyphs
   writes (below); the Export button writes every master of the front font as a UFO,
@@ -773,15 +773,9 @@ def gpOptions():
 GLYPHDATA_PATH_KEY = DEFAULTS_PREFIX + "gp.glyphDataPath"
 
 
-# earlier versions used this fixed file; it stays the starting value where it exists
-OLD_GLYPHDATA_PATH = os.path.expanduser("~/Github/Klim/_klim_claude/GlyphData/GlyphData-Klim.xml")
-
-
+# no default path: empty until the user chooses a file
 def glyphDataPath():
-	path = Glyphs.defaults[GLYPHDATA_PATH_KEY]
-	if not path and os.path.isfile(OLD_GLYPHDATA_PATH):
-		path = OLD_GLYPHDATA_PATH
-	return path or None
+	return Glyphs.defaults[GLYPHDATA_PATH_KEY] or None
 
 
 def _resources():
@@ -1043,7 +1037,7 @@ class UFOExportTools(GeneralPlugin):
 		self.fields = {}
 		self.ufoFolders = {}   # font file path -> chosen UFO output folder
 		self.dsPath = Glyphs.defaults[DEFAULTS_PREFIX + "gp.designspace"]
-		self.gpFolder = None    # None: <designspace folder>/_no_git
+		self.gpFolder = None    # no default: chosen by the user (reset when the designspace changes)
 
 		# File > UFO Export Tools > …
 		submenu = NSMenu.alloc().initWithTitle_(PLUGIN_NAME)
@@ -1383,9 +1377,7 @@ class UFOExportTools(GeneralPlugin):
 
 	@objc.python_method
 	def glyphspackageFolder(self):
-		if self.gpFolder:
-			return self.gpFolder
-		return os.path.join(os.path.dirname(self.dsPath), "_no_git") if self.dsPath else None
+		return self.gpFolder or None
 
 	@objc.python_method
 	def refreshGlyphspackageFields(self):
@@ -1414,7 +1406,7 @@ class UFOExportTools(GeneralPlugin):
 		self.refreshGlyphspackageFields()
 
 	def chooseGlyphspackageFolder_(self, sender):
-		path = choosePath("Output folder for the glyphspackages", self.glyphspackageFolder())
+		path = choosePath("Output folder for the glyphspackages", self.glyphspackageFolder() or self.dsPath)
 		if path:
 			self.gpFolder = path
 		self.refreshGlyphspackageFields()
@@ -1422,6 +1414,9 @@ class UFOExportTools(GeneralPlugin):
 	def buildGlyphspackages_(self, sender):
 		if not self.dsPath or not os.path.isfile(self.dsPath):
 			Message(title="Build Glyphspackage", message="Choose a designspace first.")
+			return
+		if not self.glyphspackageFolder():
+			Message(title="Build Glyphspackage", message="Choose an output folder first.")
 			return
 		if setting(gpKey("glyphData"), False) and not (glyphDataPath() and os.path.isfile(glyphDataPath())):
 			Message(title="Build Glyphspackage", message="Choose a GlyphData file, or uncheck \u201cCopy GlyphData file next to the packages\u201d.")

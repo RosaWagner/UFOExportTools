@@ -6,8 +6,8 @@ Also runs as a plain script with the front document = a .designspace and DEFAULT
 
 Reads the UFOs listed in a designspace and merges them into Glyphs files:
 <Family>.glyphspackage and <Family>-Italic.glyphspackage (or one package if
-"split" is off), saved in the output folder (default: _no_git next to the
-designspace). The designspace file itself is only read.
+"split" is off), saved in the output folder (no default: the plugin
+window asks for one; as a plain script, a folder dialog does). The designspace file itself is only read.
 """
 
 import contextlib
@@ -18,7 +18,7 @@ import shutil
 import time
 import uuid
 
-from GlyphsApp import Glyphs, GSFont, GSAxis, GSGlyph, GSInstance, GSControlLayer, Message
+from GlyphsApp import Glyphs, GSFont, GSAxis, GSGlyph, GSInstance, GSControlLayer, Message, GetFolder
 from fontTools.designspaceLib import DesignSpaceDocument
 from Foundation import NSPoint
 import xml.etree.ElementTree as ET
@@ -510,10 +510,6 @@ def finish(base, ds, axes, sources, masters, ref_src, options, italic, glyphs_im
 	return base, moved
 
 
-def default_output_folder(ds_path):
-	return os.path.join(os.path.dirname(ds_path), "_no_git")
-
-
 def main(ds_path=None, out_folder=None, options=None):
 	"""Build the glyphspackage(s). Returns the saved paths.
 	The report is collected while building and printed to the Macro window at
@@ -538,7 +534,10 @@ def _build(ds_path=None, out_folder=None, options=None):
 	if not ds_path or not ds_path.lower().endswith(".designspace"):
 		Message(title="No designspace", message="Choose a .designspace file (or open one in Glyphs).")
 		return []
-	out_folder = out_folder or default_output_folder(ds_path)
+	if not out_folder:
+		out_folder = GetFolder(message="Output folder for the glyphspackages")
+	if not out_folder:
+		return []
 
 	print("Designspace: %s" % ds_path)
 	print("Output folder: %s" % out_folder)
