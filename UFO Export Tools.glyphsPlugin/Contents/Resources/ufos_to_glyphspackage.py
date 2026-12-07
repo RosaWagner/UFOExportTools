@@ -46,7 +46,9 @@ DEFAULT_OPTIONS = {
 	"removeStems": True,         # remove PostScript stems (font.stems)
 	"writeLastChange": False,    # Font Info: unchecked = "Write lastChange" parameter set to off;
 	                             # checked = no parameter (Glyphs' default: lastChange is written)
-	"disableAutomatic": True,    # Font Info: DisableAllAutomaticBehaviour
+	"disableAutomatic": False,   # Font Info: DisableAllAutomaticBehaviour. Off: UFO Export Tools sets it
+	                             # only while writing UFOs (kept in Font Info, it breaks normal exports
+	                             # of fonts with non-exporting component glyphs)
 	"slantOffset": True,         # lib.plist italicSlantOffset -> master parameter "Slant offset"
 	"alignmentTab": True,        # open a tab with the glyphs whose component alignment was disabled
 	"glyphData": False,          # copy the GlyphData file ("glyphDataPath") next to the packages

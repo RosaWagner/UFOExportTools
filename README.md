@@ -33,7 +33,6 @@ Pick a `.designspace` (the front document is used if it is one) and an output fo
 | Masters | Open tab with disabled component alignments | on |
 | | Remove PostScript stems | on |
 | Font Info | Write lastChange | off |
-| | DisableAllAutomaticBehaviour | on |
 | UFO parameters | Keep Italic Slant Offset | on |
 | Files | Split Upright and Italic into two packages | on |
 | | Copy GlyphData file next to the packages (+ GlyphData file: Choose…) | off |
@@ -61,6 +60,7 @@ Exports every master of the front font into the output folder (default: the fold
 | Section | Option | Default |
 |---|---|---|
 | Packages | Export Upright and Italic packages together | off |
+| Designspace | Create designspace file | off |
 | Normalize | Normalize UFOs with ufonormalizer | on |
 | Layers | Export backgrounds | on |
 | Keep existing files | features.fea, metainfo.plist, fontinfo.plist | on |
@@ -68,7 +68,16 @@ Exports every master of the front font into the output folder (default: the fold
 | UFO parameters | Show Lib parameters… | — |
 | Report | Show report in Macro window | off |
 
-**Export Upright and Italic packages together:** when the other package of the same designspace (Upright ↔ Italic, by "Italic" in the file name) is open too, both are exported in one go.
+**Export Upright and Italic packages together:** when the other package of the same designspace (Upright ↔ Italic, by "Italic" in the file name) is open too, both are exported in one go. Without a designspace yet, the other open package of the same family name is used.
+
+**Create designspace file:** writes the designspace from the package after the export. It **overwrites** the existing designspace (found next to the package, up to three folders up, or in the output folder); without one, it creates `<FamilyName>.designspace` in the output folder. It takes from the package:
+- the axes: registered names (`weight`, `width`, `italic`…) with Glyphs' axis name as the English label name, a mapping from the masters' and instances' external (user) to internal (design) values, and the default from the Variable Font Origin master,
+- one source per exported master; the default source (Variable Font Origin master, Upright) copies lib, groups, features and info,
+- the named static instances, with `filename` (`_instances/Family-Style.ufo`), without style map names; the unnamed export-format instances are left out,
+- STAT axis values as axis `<labels>`: one per instance weight, named after the instance without the italic word ("Buch Kursiv" → Buch). The default value is the axis's Regular: elidable, and linked to 700 when there is one. With more than one axis besides `ital`, the standard names are used for wght and wdth. The `ital` axis gets Upright (elidable, linked to 1) and the italic word of the instance names (Italic, Kursiv…). `elidedfallbackname` is the default weight's label,
+- the variable font settings, as `<variable-fonts>`, named after the setting's family name and name ("Regular" left out): e.g. `Baskervville VF` / `Baskervville VF Italic`, files `BaskervvilleVF.ttf` / `BaskervvilleVF-Italic.ttf`, or the setting's `fileName` parameter; with the full axis range.
+
+Sources and instances are sorted Upright first, then Italic, each by weight. Anything else in an existing designspace (rules, lib, layer sources…) is not kept. For a family split into an Upright and an Italic package, the other side's sources, instances, variable font and axis labels are kept from the existing file, and an `ital` axis (0 = Upright, 1 = Italic) is added once both sides are in it.
 
 **Export backgrounds:** unchecked leaves the background layer (`glyphs.public.background`) out of the UFOs and removes it from layercontents.plist. The glyphspackage keeps its backgrounds.
 
@@ -82,11 +91,13 @@ Exports every master of the front font into the output folder (default: the fold
 
 The sortDescriptor is rebuilt from the glyph order, so the RoboFont font window shows the same order.
 
+**Slant offset:** each UFO gets `com.typemytype.robofont.italicSlantOffset` from its master's **"Slant offset"** parameter. When the master has none and the UFO has no value yet (e.g. UFOs first written by Glyphs), it is calculated like RoboFont does: `round(tan(italicAngle) × xHeight / 2)` from the UFO's fontinfo.plist (Baskervville Italic: −18°, x-height 440 → −71). The calculated value is also added to the master as its "Slant offset" custom parameter (save the package afterwards). Uprights (italic angle 0) get none. An existing value in the UFO is never recalculated.
+
 ### Round-Trip-Safe Settings
 
 For UFOs that come back the way they went in:
 
-- **DisableAllAutomaticBehaviour** in Font Info. Without it, combining marks are exported with width 0. Export UFOs warns you when it's missing and can add it.
+- **DisableAllAutomaticBehaviour** while writing UFOs. Without it, combining marks are exported with width 0. The plugin switches it on only for the UFO export (Export UFOs and *File > Export > UFO*) and then restores Font Info, so you don't need it in Font Info. Kept in Font Info, it stops Glyphs from decomposing components of non-exporting glyphs, and normal OTF/TTF/variable exports of such fonts fail.
 - **"Decompose smart stuff" off.** Otherwise Glyphs writes inherited anchors into every composite. Export UFOs always exports with it off; in *File > Export > UFO,* uncheck it yourself.
 
 ### Tips

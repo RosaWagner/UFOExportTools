@@ -9,6 +9,10 @@ Menu File > UFO Export Tools:
 - Export UFOs…: window with the output folder and what happens to every UFO Glyphs
   writes (below); the Export button writes every master of the front font as a UFO,
   named after its designspace source when one matches, then closes the window.
+  "Create designspace file" (off by default) writes the designspace from the
+  package (axes, sources, instances, variable fonts), overwriting the existing one,
+  else in the output folder; for Upright / Italic packages, the other side is kept
+  and an ital axis is added.
 File > Export > UFO keeps working as usual, with these settings applied.
 
 Runs ufonormalizer on every UFO that Glyphs writes:
@@ -321,6 +325,20 @@ def _masterParameter(fonts, masterID, name):
 	return None
 
 
+def _findMaster(fonts, masterID):
+	"""The GSFontMaster with this ID in the exported fonts, or None."""
+	if not masterID:
+		return None
+	for font in fonts:
+		try:
+			for master in font.masters:
+				if master.id == masterID:
+					return master
+		except Exception:
+			continue
+	return None
+
+
 def _libParameter(lib, name):
 	"""Fallback: the parameter as Glyphs stored it in lib.plist."""
 	for parameter in lib.get(GLYPHS_MASTER_PARAMETERS_KEY) or []:
@@ -360,6 +378,26 @@ def _removeGlyphsParameter(lib, names):
 	return True
 
 
+SLANT_OFFSET_KEY = "com.typemytype.robofont.italicSlantOffset"
+
+
+def computedSlantOffset(ufo):
+	"""RoboFont's italic slant offset from the UFO's fontinfo.plist, as in Klim's
+	RoboFont script: tan(italicAngle) * xHeight / 2, rounded. None for an upright
+	(italic angle 0) or when the values are missing."""
+	import math
+	import plistlib
+	try:
+		with open(os.path.join(ufo, "fontinfo.plist"), "rb") as f:
+			info = plistlib.load(f)
+		angle, xHeight = info.get("italicAngle"), info.get("xHeight")
+	except Exception:
+		return None
+	if not angle or xHeight is None:
+		return None
+	return int(round(math.tan(angle * math.pi / 180) * (xHeight * 0.5)))
+
+
 def writeLibParameters(ufos, fonts, keys, glyphsLibs, masterByUFO=None):
 	"""Write the master custom parameters named in keys as top-level lib keys.
 	The master is found via com.schriftgestaltung.fontMasterID in the lib.plist
@@ -395,6 +433,22 @@ def writeLibParameters(ufos, fonts, keys, glyphsLibs, masterByUFO=None):
 					value = _masterParameter(fonts, masterID, parameterName)
 				if value is None and master is None:
 					value = _libParameter(glyphsLib, parameterName)
+			if value is None and key == SLANT_OFFSET_KEY and key not in lib:
+				# no "Slant offset" parameter and no value yet (UFO first written by
+				# Glyphs): calculate it like RoboFont does
+				value = computedSlantOffset(ufo)
+				if value is not None:
+					log("%s: no \"%s\" parameter, %s calculated from italic angle and x-height: %s" % (
+						os.path.basename(ufo), name, key, value))
+					# also into the package, so the master has it from now on
+					target = master if master is not None else _findMaster(fonts, masterID)
+					if target is not None:
+						try:
+							target.customParameters[name] = value
+							log("master %s: custom parameter \"%s\" = %s added (save the package)" % (
+								target.name, name, value))
+						except Exception:
+							log("could not add \"%s\" to master %s\n%s" % (name, target.name, traceback.format_exc()))
 			if value is None:
 				log("! %s: master %shas no \"%s\" parameter, %s left as %s" % (
 					os.path.basename(ufo), ("%s " % master.name) if master is not None else "",
@@ -677,6 +731,54 @@ def _pythonSignature(imp):
 	return signature
 
 
+# DisableAllAutomaticBehaviour is only needed while UFOs are written (otherwise
+# Glyphs exports combining marks with width 0, among other automatic changes).
+# Kept in Font Info it also stops Glyphs from decomposing components of
+# non-exporting glyphs in normal OTF/TTF/variable exports, which then fail.
+# So the plugin switches it on for the UFO export only and restores Font Info.
+AUTOMATIC_PARAMETER = "DisableAllAutomaticBehaviour"
+
+
+def disableAutomaticTemporarily(font):
+	"""Sets DisableAllAutomaticBehaviour on font for a UFO export, unless it is
+	already on. Returns a function that restores Font Info as it was (and the
+	document's unsaved-changes state)."""
+	try:
+		existing = [p for p in font.customParameters if p.name == AUTOMATIC_PARAMETER]
+	except Exception:
+		return lambda: None
+	if any(p.active and p.value for p in existing):
+		return lambda: None
+	old = [(p.value, p.active) for p in existing]
+	doc, edited = None, None
+	try:
+		doc = font.parent
+		edited = bool(doc.isDocumentEdited())
+	except Exception:
+		doc = None
+	font.customParameters[AUTOMATIC_PARAMETER] = True
+	for p in font.customParameters:
+		if p.name == AUTOMATIC_PARAMETER:
+			p.active = True
+
+	def restore():
+		try:
+			del font.customParameters[AUTOMATIC_PARAMETER]
+			if old:  # was there but off / inactive: put it back as it was
+				font.customParameters[AUTOMATIC_PARAMETER] = old[0][0]
+				for p in font.customParameters:
+					if p.name == AUTOMATIC_PARAMETER:
+						p.active = old[0][1]
+		except Exception:
+			log("could not restore %s in Font Info\n%s" % (AUTOMATIC_PARAMETER, traceback.format_exc()))
+		if doc is not None and edited is False:
+			try:
+				doc.updateChangeCount_(2)  # NSChangeCleared: the export changed nothing
+			except Exception:
+				pass
+	return restore
+
+
 def _makeWrapper(original):
 	def wrapper(self, obj, url, error):
 		if getattr(_state, "bypass", False):
@@ -690,6 +792,12 @@ def _makeWrapper(original):
 			_state.snapshot = {}
 			_state.fonts = []
 			_state.start = time.time()
+			_state.restoreAutomatic = None
+			if obj is not None and hasattr(obj, "masters"):
+				try:
+					_state.restoreAutomatic = disableAutomaticTemporarily(obj)
+				except Exception:
+					log(traceback.format_exc())
 		_state.depth = depth + 1
 		path = _urlPath(url)
 		_state.paths.append(path)
@@ -703,6 +811,9 @@ def _makeWrapper(original):
 			result = original(self, obj, url, None)
 		finally:
 			_state.depth -= 1
+			if _state.depth == 0 and getattr(_state, "restoreAutomatic", None):
+				restoreAutomatic, _state.restoreAutomatic = _state.restoreAutomatic, None
+				restoreAutomatic()
 		if not isinstance(result, tuple):
 			result = (result, None)
 		if _state.depth == 0:
@@ -748,7 +859,6 @@ GP_SECTIONS = [
 	]),
 	("Font Info", [
 		("writeLastChange", "Write lastChange", False),
-		("disableAutomatic", "DisableAllAutomaticBehaviour", True),
 	]),
 	("UFO parameters", [
 		("slantOffset", "Keep Italic Slant Offset", True),
@@ -862,7 +972,10 @@ def matchMastersToSources(font, ds):
 	only sources of the same side ("italic" in the file name) are considered."""
 	axes = list(ds.axes)
 	sources = list(ds.sources)
-	if len(font.axes) < len(axes):
+	if not any(a.axisTag == "ital" for a in font.axes):
+		# a split package (one side only): leave out the ital axis and only use
+		# sources of the same side, also when the designspace has no ital axis yet
+		# (created from the other side's package)
 		axes = [a for a in axes if a.tag != "ital"]
 		italic = _isItalicPath(font.filepath)
 		sources = [s for s in sources if _isItalicPath(s.path) == italic]
@@ -879,16 +992,458 @@ def matchMastersToSources(font, ds):
 	return result
 
 
-def ufoTargets(font):
+def ufoTargets(font, folder=None):
 	"""(default output folder, {master index: UFO file name}) from the designspace,
-	if one is found; masters without a source get Glyphs' own file name."""
-	dsPath = findDesignspace(font.filepath)
+	if one is found (next to the package, or in folder); masters without a source
+	get Glyphs' own file name."""
+	dsPath = findDesignspace(font.filepath) or (designspaceIn(folder) if folder else None)
 	if not dsPath:
 		return (os.path.dirname(font.filepath) if font.filepath else None), {}
 	from fontTools.designspaceLib import DesignSpaceDocument
 	pairs = matchMastersToSources(font, DesignSpaceDocument.fromfile(dsPath))
 	folder = os.path.dirname(os.path.normpath(next(iter(pairs.values())))) if pairs else os.path.dirname(dsPath)
 	return folder, dict((i, os.path.basename(p)) for i, p in pairs.items())
+
+
+# --- Export UFOs: "Create designspace file" (off by default) ------------------
+# Writes the designspace after the export, from the package, overwriting the
+# existing one (found next to the package, up to three folders up, or in the
+# output folder), else <folder>/<Family>.designspace: axes (with mapping from the
+# masters' and instances' external / internal values), one source per exported
+# master, the named static instances, STAT axis values (axis <labels>, from the
+# instance names) and the variable font settings as <variable-fonts>. No style
+# map names (stylemapfamilyname / stylemapstylename).
+# Split families (Upright / Italic packages): the other side's sources, instances
+# and variable fonts are kept from the existing file, and an ital axis
+# (0 = Upright, 1 = Italic) is added once both sides are in it.
+
+CREATE_DESIGNSPACE_KEY = DEFAULTS_PREFIX + "ufo.createDesignspace"
+ITAL_AXIS = ("ital", "italic")  # tag, designspace axis name
+
+
+def _externalValues(obj, internal):
+	"""External (user) axis values of a master or instance; the internal ones
+	when Glyphs has none."""
+	try:
+		values = [_number(v) for v in list(obj.externalAxesValues)]
+		if len(values) == len(internal):
+			return values
+	except Exception:
+		pass
+	try:
+		locations = obj.customParameters["Axis Location"]
+		if locations and len(locations) == len(internal):
+			return [_number(loc["Location"]) for loc in locations]
+	except Exception:
+		pass
+	return list(internal)
+
+
+def _familyName(font):
+	return font.familyName or "Untitled"
+
+
+def _resolveFamily(text, font):
+	return (text or "").replace("{{{familyNames}}}", _familyName(font)).strip()
+
+
+def _instanceFamily(instance, font):
+	try:
+		name = instance.familyName
+	except Exception:
+		name = None
+	return _resolveFamily(name, font) or _familyName(font)
+
+
+def _isVariableInstance(instance):
+	try:
+		return int(instance.type) == 1  # INSTANCETYPEVARIABLE
+	except Exception:
+		return False
+
+
+def staticInstances(font):
+	"""Named static instances (type INSTANCETYPESINGLE). Variable font settings,
+	icons and the Glyphs 4 export-format instances (stored as type "static", no
+	name) are left out."""
+	result = []
+	for instance in font.instances:
+		try:
+			if int(instance.type) != 0:  # INSTANCETYPESINGLE
+				continue
+		except Exception:
+			pass
+		if not (instance.name or "").strip():
+			continue
+		result.append(instance)
+	return result
+
+
+def variableInstances(font):
+	return [i for i in font.instances if _isVariableInstance(i)]
+
+
+# STAT axis values (designspace axis <labels>). Standard names when the label
+# can't come from the instance names (more than one axis besides ital).
+STANDARD_LABELS = {
+	"wght": {100: "Thin", 200: "ExtraLight", 300: "Light", 400: "Regular", 500: "Medium",
+		600: "SemiBold", 700: "Bold", 800: "ExtraBold", 900: "Black", 1000: "ExtraBlack"},
+	"wdth": {50: "UltraCondensed", 62.5: "ExtraCondensed", 75: "Condensed", 87.5: "SemiCondensed",
+		100: "Normal", 112.5: "SemiExpanded", 125: "Expanded", 150: "ExtraExpanded", 200: "UltraExpanded"},
+}
+# designspace axis names for registered tags (Klim style: "weight", "italic");
+# Glyphs' axis name goes into <labelname xml:lang="en">
+REGISTERED_AXIS_NAMES = {"wght": "weight", "wdth": "width", "ital": "italic", "slnt": "slant", "opsz": "optical"}
+
+
+def _axisName(gsAxis):
+	return REGISTERED_AXIS_NAMES.get(gsAxis.axisTag, gsAxis.name)
+
+
+def _commonLastWord(names):
+	"""The last word all names share ("Buch Kursiv", "Fett Kursiv" -> "Kursiv"), or None."""
+	words = [n.split()[-1] for n in names if n and n.split()]
+	if words and len(set(words)) == 1 and (len(words) > 1 or words[0].lower() == "italic"):
+		return words[0]
+	return None
+
+
+def _italicWord(font):
+	"""The word naming the italic in this (italic) package's instances: Italic, Kursiv…"""
+	return _commonLastWord([i.name.strip() for i in staticInstances(font)]) or "Italic"
+
+
+def _labelName(styleName, italicWord=None):
+	"""Instance name without the italic word: "Buch Kursiv" -> "Buch",
+	"Italic" alone -> "" (the default weight's name is elided in the instance name)."""
+	words = (styleName or "").split()
+	if italicWord and words and words[-1] == italicWord:
+		words = words[:-1]
+	return " ".join(words)
+
+
+def axisLabelValues(font, italicWord=None):
+	"""{axis index: {user value: label name}} for the STAT table, from the named
+	static instances (masters when there are none). An empty name means the
+	instance names elide that value (e.g. "Italic" at Regular)."""
+	objects = staticInstances(font) or list(font.masters)
+	result = dict((i, {}) for i in range(len(font.axes)))
+	single = len(font.axes) == 1
+	for obj in objects:
+		internal = [_number(v) for v in list(obj.axes)]
+		external = _externalValues(obj, internal)
+		for i, (axis, user) in enumerate(zip(font.axes, external)):
+			if single:
+				name = _labelName(obj.name.strip(), italicWord)
+			else:
+				name = STANDARD_LABELS.get(axis.axisTag, {}).get(user)
+			if name is not None and result[i].get(user) in (None, ""):
+				result[i][user] = name
+	return result
+
+
+def _axisLabels(values, default, AxisLabelDescriptor):
+	"""AxisLabelDescriptors sorted by value, from {user value: (name, elidable)}.
+	The default value is the Regular of the axis: elidable, and linked to 700 when
+	there is one (style linking in STAT). A name left empty by the instance names
+	("Italic" at the default weight) becomes "Regular"."""
+	labels = []
+	for user in sorted(values):
+		name, elidable = values[user]
+		if not name:
+			name = "Regular"
+		label = AxisLabelDescriptor(name=name, userValue=user, elidable=bool(elidable) or user == default)
+		if user == default and 700 in values and user != 700:
+			label.linkedUserValue = 700
+		labels.append(label)
+	return labels
+
+
+def _axisPairs(font):
+	"""{axis index: {user value: design value}} from masters and static instances."""
+	pairs = dict((i, {}) for i in range(len(font.axes)))
+	objects = list(font.masters) + staticInstances(font)
+	for obj in objects:
+		internal = [_number(v) for v in list(obj.axes)]
+		external = _externalValues(obj, internal)
+		for i, (user, design) in enumerate(zip(external, internal)):
+			pairs[i].setdefault(user, design)
+	return pairs
+
+
+def _originMaster(font):
+	try:
+		originID = font.customParameters["Variable Font Origin"]
+	except Exception:
+		originID = None
+	for master in font.masters:
+		if master.id == originID:
+			return master
+	return font.masters[0]
+
+
+def _setItal(location, value):
+	location[ITAL_AXIS[1]] = value
+
+
+def designspaceIn(folder):
+	"""The .designspace in folder (the first one by name), or None."""
+	try:
+		found = sorted(n for n in os.listdir(folder) if n.lower().endswith(".designspace"))
+	except (OSError, TypeError):
+		return None
+	return os.path.join(folder, found[0]) if found else None
+
+
+def designspaceFor(font, folder=None):
+	"""The designspace next to the package (or up to three folders up), else the
+	one in the UFO output folder."""
+	return findDesignspace(font.filepath) or (designspaceIn(folder) if folder else None)
+
+
+def _isItalicSource(src):
+	return _isItalicPath(src.filename or src.path)
+
+
+def _italLocation(obj, italName):
+	for loc in (getattr(obj, "userLocation", None), getattr(obj, "designLocation", None)):
+		if loc and italName in loc:
+			return loc[italName]
+	return None
+
+
+def _isItalicInstance(inst, italName):
+	value = _italLocation(inst, italName) if italName else None
+	if value is not None:
+		return bool(value)
+	return "italic" in (inst.styleMapStyleName or inst.styleName or "").lower()
+
+
+def _isItalicVF(vf, italName):
+	for sub in vf.axisSubsets:
+		if italName and sub.name == italName and hasattr(sub, "userValue"):
+			return bool(sub.userValue)
+	return "italic" in (vf.name or "").lower()
+
+
+def _renameKeys(location, names):
+	if not location:
+		return location
+	return dict((names.get(k, k), v) for k, v in location.items())
+
+
+def updateDesignspace(font, folder, masterByUFO, dsPath=None):
+	"""Writes the designspace from the package, overwriting the existing one
+	(dsPath) or creating <folder>/<Family>.designspace.
+	Split packages (no ital axis): the other side's sources, instances and variable
+	fonts are kept from the existing file, and an ital axis is added when both
+	sides are in it. Returns the designspace path, or None."""
+	from fontTools.designspaceLib import (
+		AxisDescriptor, DiscreteAxisDescriptor, AxisLabelDescriptor, DesignSpaceDocument,
+		InstanceDescriptor, RangeAxisSubsetDescriptor, SourceDescriptor,
+		ValueAxisSubsetDescriptor, VariableFontDescriptor)
+
+	ufoByMaster = dict((m.id, path) for path, m in masterByUFO.items())
+	if not ufoByMaster:
+		return None
+	split = not any(a.axisTag == ITAL_AXIS[0] for a in font.axes)
+	italic = split and _isItalicPath(font.filepath)
+	side = ("Italic" if italic else "Upright") if split else "all masters"
+
+	if not (dsPath and os.path.exists(dsPath)):
+		dsPath = os.path.join(folder, _familyName(font).replace(" ", "") + ".designspace")
+	old = DesignSpaceDocument.fromfile(dsPath) if os.path.exists(dsPath) else None
+	dsFolder = os.path.dirname(dsPath)
+	doc = DesignSpaceDocument()
+	doc.formatVersion = "5.0"
+
+	# axes from this package
+	pairs = _axisPairs(font)
+	origin = _originMaster(font)
+	originInternal = [_number(v) for v in list(origin.axes)]
+	originExternal = _externalValues(origin, originInternal)
+	italicWord = _italicWord(font) if italic else None
+	labelValues = axisLabelValues(font, italicWord)
+	axisNames = []
+	for i, gsAxis in enumerate(font.axes):
+		users = sorted(pairs[i])
+		axis = AxisDescriptor()
+		axis.name, axis.tag = _axisName(gsAxis), gsAxis.axisTag
+		axis.labelNames = {"en": gsAxis.name}
+		axis.minimum, axis.maximum, axis.default = users[0], users[-1], originExternal[i]
+		axis.map = [(u, pairs[i][u]) for u in users]
+		if all(u == d for u, d in axis.map):
+			axis.map = []
+		doc.axes.append(axis)
+		axisNames.append(axis.name)
+
+	# split packages: keep the other side from the existing designspace
+	kept = None
+	keptLabels = {}  # axis tag -> {user value: (name, elidable)}
+	if split and old is not None:
+		oldItal = next((a.name for a in old.axes if a.tag == ITAL_AXIS[0]), None)
+		names = {}  # old axis name -> new axis name, by tag
+		for a in old.axes:
+			if a.tag == ITAL_AXIS[0]:
+				names[a.name] = ITAL_AXIS[1]
+			else:
+				new = next((n for n, g in zip(axisNames, font.axes) if g.axisTag == a.tag), None)
+				if new:
+					names[a.name] = new
+		kept = (
+			[s for s in old.sources if _isItalicSource(s) != italic],
+			[i for i in old.instances if _isItalicInstance(i, oldItal) != italic],
+			[v for v in old.variableFonts if _isItalicVF(v, oldItal) != italic])
+		for s in kept[0]:
+			s.designLocation = _renameKeys(s.designLocation, names)
+		for i in kept[1]:
+			i.designLocation = _renameKeys(i.designLocation, names)
+			i.userLocation = _renameKeys(i.userLocation, names)
+			i.styleMapFamilyName = i.styleMapStyleName = None
+		for v in kept[2]:
+			for sub in v.axisSubsets:
+				sub.name = names.get(sub.name, sub.name)
+		if not kept[0]:
+			kept = None
+		else:
+			# the other side's axis values (min / max / map / labels) stay in the axes
+			for a in old.axes:
+				keptLabels[a.tag] = dict((_number(l.userValue), (l.name, l.elidable)) for l in a.axisLabels)
+				axis = next((x for x in doc.axes if x.tag == a.tag), None)
+				if axis is None:
+					continue
+				axis.minimum = min(axis.minimum, a.minimum)
+				axis.maximum = max(axis.maximum, a.maximum)
+				if a.map:
+					known = dict(axis.map) if axis.map else dict((u, u) for u in pairs[axisNames.index(axis.name)])
+					for u, d in a.map:
+						if u in known and known[u] != d:
+							log("! designspace axis %s: %s maps to %s in the %s package, %s in the other side; kept %s" % (
+								axis.name, u, known[u], side, d, known[u]))
+						known.setdefault(u, d)
+					axis.map = sorted(known.items())
+			if italicWord is None:  # upright package: the italic word from the kept side
+				oldItalLabels = keptLabels.get(ITAL_AXIS[0], {})
+				italicWord = oldItalLabels.get(1, (None,))[0] or _commonLastWord([i.styleName for i in kept[1]])
+
+	# STAT labels: this package's values, plus the kept side's for values it doesn't have
+	for i, axis in enumerate(doc.axes):
+		values = dict((u, (n, None)) for u, n in labelValues[i].items())
+		for u, (n, elidable) in keptLabels.get(axis.tag, {}).items():
+			if u not in values:
+				values[u] = (n, elidable)
+			elif not values[u][0]:
+				values[u] = (n, True)  # elided in this side's names: kept name, elidable
+			elif elidable:
+				values[u] = (values[u][0], True)  # elided in the other side's names
+		axis.axisLabels = _axisLabels(values, axis.default, AxisLabelDescriptor)
+
+	italValue = None
+	if kept:
+		ital = DiscreteAxisDescriptor()
+		ital.tag, ital.name = ITAL_AXIS
+		ital.labelNames = {"en": "Italic"}
+		ital.values, ital.default = [0, 1], 0
+		ital.axisLabels = [
+			AxisLabelDescriptor(name="Upright", userValue=0, elidable=True, linkedUserValue=1),
+			AxisLabelDescriptor(name=italicWord or "Italic", userValue=1)]
+		doc.axes.append(ital)
+		italValue = 1 if italic else 0
+		other = 0 if italic else 1
+		for s in kept[0]:
+			_setItal(s.designLocation, other)
+		for i in kept[1]:
+			_setItal(i.userLocation if i.userLocation else i.designLocation, other)
+		for v in kept[2]:
+			if not any(sub.name == ITAL_AXIS[1] for sub in v.axisSubsets):
+				v.axisSubsets.append(ValueAxisSubsetDescriptor(name=ITAL_AXIS[1], userValue=other))
+
+	# this package: sources, named static instances, variable fonts
+	sources, instances, vfs = [], [], []
+	for master in font.masters:
+		ufo = ufoByMaster.get(master.id)
+		if not ufo:
+			continue
+		src = SourceDescriptor()
+		src.filename = os.path.relpath(ufo, dsFolder)
+		src.familyName = _familyName(font)
+		src.styleName = master.name
+		src.designLocation = dict(zip(axisNames, [_number(v) for v in list(master.axes)]))
+		if italValue is not None:
+			_setItal(src.designLocation, italValue)
+		sources.append(src)
+	for instance in staticInstances(font):
+		family = _instanceFamily(instance, font)
+		inst = InstanceDescriptor()
+		inst.familyName = family
+		inst.styleName = instance.name.strip()
+		inst.filename = "_instances/%s-%s.ufo" % (family.replace(" ", ""), inst.styleName.replace(" ", ""))
+		inst.designLocation = dict(zip(axisNames, [_number(v) for v in list(instance.axes)]))
+		if italValue is not None:
+			_setItal(inst.designLocation, italValue)
+		instances.append(inst)
+	for instance in variableInstances(font):
+		# from the variable font setting: its family name ("{{{familyNames}}} VF") and
+		# its name ("Regular" is left out, "Italic", "Roman"…), or its fileName parameter
+		family = _instanceFamily(instance, font)
+		if family == _familyName(font):
+			family += " VF"
+		style = (instance.name or "").strip()
+		if style == "Regular":
+			style = ""
+		if italic and not any(w in (family + " " + style).lower() for w in ("italic", (italicWord or "italic").lower())):
+			style = (style + " " + (italicWord or "Italic")).strip()  # keep the two sides apart
+		vf = VariableFontDescriptor(name=(family + " " + style).strip())
+		try:
+			fileName = instance.customParameters["fileName"]
+		except Exception:
+			fileName = None
+		if fileName:
+			fileName = os.path.basename(str(fileName))
+			vf.filename = fileName if fileName.lower().endswith((".ttf", ".otf")) else fileName + ".ttf"
+		else:
+			vf.filename = family.replace(" ", "") + ("-" + style.replace(" ", "") if style else "") + ".ttf"
+		vf.axisSubsets = []
+		for n in axisNames:
+			axis = doc.getAxis(n)
+			vf.axisSubsets.append(RangeAxisSubsetDescriptor(
+				name=n, userMinimum=axis.minimum, userMaximum=axis.maximum, userDefault=axis.default))
+		if italValue is not None:
+			vf.axisSubsets.append(ValueAxisSubsetDescriptor(name=ITAL_AXIS[1], userValue=italValue))
+		vfs.append(vf)
+
+	# the default source (Variable Font Origin master, Upright) carries lib, groups,
+	# features and info for the variable font, as in Klim's designspaces
+	if not italic:
+		for master, src in zip([m for m in font.masters if ufoByMaster.get(m.id)], sources):
+			if master.id == origin.id:
+				src.copyLib = src.copyGroups = src.copyFeatures = src.copyInfo = True
+
+	# Upright first, then Italic; each by weight (and the other axes)
+	def order(item):
+		loc = item.getFullDesignLocation(doc)
+		return [loc.get(ITAL_AXIS[1], 0)] + [loc.get(a.name, 0) for a in doc.axes if a.tag != ITAL_AXIS[0]]
+	allSources = sources + (kept[0] if kept else [])
+	allInstances = instances + (kept[1] if kept else [])
+	doc.sources = sorted(allSources, key=order)
+	doc.instances = sorted(allInstances, key=order)
+	doc.variableFonts = sorted(vfs + (kept[2] if kept else []), key=lambda v: _isItalicVF(v, ITAL_AXIS[1]))
+
+	defaultLabel = None
+	for axis in doc.axes:
+		if axis.tag == ITAL_AXIS[0]:
+			continue
+		for l in axis.axisLabels:
+			if l.userValue == axis.default:
+				defaultLabel = defaultLabel or l.name
+	doc.elidedFallbackName = defaultLabel or "Regular"
+
+	doc.write(dsPath)
+	log("%s designspace %s: %s (%d sources, %d instances, %d variable fonts)%s" % (
+		"overwrote" if old is not None else "created", os.path.basename(dsPath), side,
+		len(sources), len(instances), len(vfs),
+		", other side kept from the previous file" if kept else ""))
+	return dsPath
 
 
 def exportMasterUFO(font, masterIndex, folder, fileName, snapshot, keep):
@@ -957,8 +1512,6 @@ def otherSidePackage(font):
 	if font is None or not font.filepath:
 		return None
 	dsPath = findDesignspace(font.filepath)
-	if not dsPath:
-		return None
 	italic = _isItalicPath(font.filepath)
 	for other in Glyphs.fonts:
 		path = other.filepath
@@ -968,8 +1521,10 @@ def otherSidePackage(font):
 			continue
 		if _isItalicPath(path) == italic:
 			continue
-		if findDesignspace(path) == dsPath:
+		if dsPath and findDesignspace(path) == dsPath:
 			return other
+		if not dsPath and not findDesignspace(path) and other.familyName == font.familyName:
+			return other  # no designspace yet: same family name
 	return None
 
 
@@ -977,7 +1532,8 @@ def exportAllUFOs(font, folder):
 	"""Every master of the font as a UFO in folder, with the Export UFOs settings applied."""
 	if not os.path.isdir(folder):
 		os.makedirs(folder)
-	_, names = ufoTargets(font)
+	_, names = ufoTargets(font, folder)
+	dsPath = designspaceFor(font, folder)
 	log("Export All UFOs: %s -> %s" % (os.path.basename(font.filepath or "Untitled"), folder))
 	removed = removeStaleUFOLibKeys(font)
 	if removed:
@@ -985,17 +1541,26 @@ def exportAllUFOs(font, folder):
 	snapshot, keep = {}, filesToKeep()
 	done, failed = [], []
 	masterByUFO = {}  # final UFO path -> the master it was written from
-	for index, master in enumerate(font.masters):
-		try:
-			ufo = exportMasterUFO(font, index, folder, names.get(index), snapshot, keep)
-			done.append(ufo)
-			masterByUFO[os.path.normpath(ufo)] = master
-			log("exported %s -> %s" % (master.name, os.path.basename(ufo)))
-		except Exception:
-			failed.append(master.name)
-			log("FAILED to export %s\n%s" % (master.name, traceback.format_exc()))
+	restoreAutomatic = disableAutomaticTemporarily(font)
+	try:
+		for index, master in enumerate(font.masters):
+			try:
+				ufo = exportMasterUFO(font, index, folder, names.get(index), snapshot, keep)
+				done.append(ufo)
+				masterByUFO[os.path.normpath(ufo)] = master
+				log("exported %s -> %s" % (master.name, os.path.basename(ufo)))
+			except Exception:
+				failed.append(master.name)
+				log("FAILED to export %s\n%s" % (master.name, traceback.format_exc()))
+	finally:
+		restoreAutomatic()
 	if done:
 		afterExport(done, None, snapshot, [font], masterByUFO)
+		if setting(CREATE_DESIGNSPACE_KEY, False):
+			try:
+				updateDesignspace(font, folder, masterByUFO, dsPath)
+			except Exception:
+				log("could not write the designspace\n%s" % traceback.format_exc())
 	summary = "%d UFO%s exported" % (len(done), "" if len(done) == 1 else "s")
 	if failed:
 		Message(title="Export UFOs", message="%s; failed: %s. Details in the Macro window log." % (summary, ", ".join(failed)))
@@ -1202,6 +1767,8 @@ class UFOExportTools(GeneralPlugin):
 				("path", "Output folder:", "ufoFolder", "chooseUFOFolder:"),
 				("section", "Packages"),
 				("check", "Export Upright and Italic packages together", BOTH_SIDES_KEY, False, 16),
+				("section", "Designspace"),
+				("check", "Create designspace file", CREATE_DESIGNSPACE_KEY, False, 16),
 				("section", "Normalize"),
 				("check", "Normalize UFOs with ufonormalizer", NORMALIZE_KEY, True, 16),
 				("section", "Layers"),
@@ -1261,9 +1828,6 @@ class UFOExportTools(GeneralPlugin):
 				# a folder chosen for the front font is used for both
 				otherFolder = folder if font.filepath in self.ufoFolders else self.ufoFolder(other)
 				jobs.append((other, otherFolder))
-		for f, _ in jobs:
-			if not self.checkAutomaticBehaviour(f):
-				return
 		if setting(UFO_REPORT_KEY, False):
 			Glyphs.showMacroWindow()
 			Glyphs.clearLog()
@@ -1278,35 +1842,6 @@ class UFOExportTools(GeneralPlugin):
 		except Exception:
 			log(traceback.format_exc())
 			Message(title="Export UFOs failed", message="Details in the Macro window log.")
-
-	@objc.python_method
-	def checkAutomaticBehaviour(self, font):
-		"""Without DisableAllAutomaticBehaviour, Glyphs exports combining marks with
-		width 0 (and does other automatic changes). Ask before exporting.
-		Returns False if the export should not run."""
-		try:
-			if font.customParameters["DisableAllAutomaticBehaviour"]:
-				return True
-		except Exception:
-			pass
-		from AppKit import NSAlert
-		alert = NSAlert.alloc().init()
-		alert.setMessageText_("DisableAllAutomaticBehaviour is not set in %s" % os.path.basename(font.filepath or "Untitled"))
-		alert.setInformativeText_(
-			"Without it, Glyphs changes the UFOs on export, for example combining marks "
-			"get a width of 0. Add the parameter to Font Info and export?")
-		alert.addButtonWithTitle_("Add and Export")   # 1000
-		alert.addButtonWithTitle_("Cancel")           # 1001
-		alert.addButtonWithTitle_("Export Anyway")    # 1002
-		answer = alert.runModal()
-		if answer == 1000:
-			font.customParameters["DisableAllAutomaticBehaviour"] = True
-			log("DisableAllAutomaticBehaviour added to Font Info of %s" % os.path.basename(font.filepath or "Untitled"))
-			return True
-		if answer == 1002:
-			log("! exported without DisableAllAutomaticBehaviour")
-			return True
-		return False
 
 	# --- Lib parameters list ---
 
