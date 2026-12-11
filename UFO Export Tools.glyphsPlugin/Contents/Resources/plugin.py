@@ -113,6 +113,7 @@ LIB_PARAMETER_NAMES = dict((key, name) for key, name, _ in LIB_PARAMETERS)
 # writes them; unchecked: the layer is left out of the UFO (folder + layercontents.plist
 # entry). The glyphspackage keeps its backgrounds either way.
 BACKGROUNDS_KEY = DEFAULTS_PREFIX + "ufo.exportBackgrounds"
+BACKUPS_KEY = DEFAULTS_PREFIX + "ufo.exportBackupLayers"
 
 
 def isBackgroundLayer(layerName):
@@ -744,6 +745,31 @@ def _pythonSignature(imp):
 AUTOMATIC_PARAMETER = "DisableAllAutomaticBehaviour"
 
 
+# Glyphs names a backup layer (the "+" in the Layers panel, or Duplicate
+# layer) with the date and time it was made, e.g. "Dec 11 25, 14:32", in
+# the format of the user's locale. A layer the user renamed has no time
+# stamp, so it is kept.
+_TIME = re.compile(r"\d{1,2}[:.]\d{2}(?:[:.]\d{2})?(?:\s*[AaPp]\.?\s?[Mm]\.?)?")
+_DIGITS = re.compile(r"\d+")
+
+
+def isBackupLayer(layer):
+	"""True for a backup layer named with a date and time by Glyphs."""
+	try:
+		if layer.isMasterLayer or layer.isSpecialLayer or layer.isBraceLayer or layer.isBracketLayer:
+			return False
+	except Exception:
+		return False
+	name = layer.name or ""
+	if "{" in name or "[" in name:
+		return False
+	match = _TIME.search(name)
+	if not match:
+		return False
+	rest = name[:match.start()] + " " + name[match.end():]
+	return bool(_DIGITS.search(rest))
+
+
 def exportCopy(font):
 	"""A copy of font, prepared for the UFO export (see above)."""
 	copy = font.copy()
@@ -763,6 +789,17 @@ def exportCopy(font):
 					count += 1
 				layer.background = None
 		log("backgrounds left out (%d layers had one)" % count)
+	if not setting(BACKUPS_KEY, False):
+		names = []
+		for glyph in copy.glyphs:
+			backups = [layer for layer in glyph.layers if isBackupLayer(layer)]
+			for layer in backups:
+				names.append("%s: %s" % (glyph.name, layer.name))
+				del glyph.layers[layer.layerId]
+		if names:
+			log("backup layers left out (%d): %s" % (len(names), ", ".join(names[:20]) + (" ..." if len(names) > 20 else "")))
+		else:
+			log("backup layers left out (none found)")
 	return copy
 
 
@@ -1753,6 +1790,7 @@ class UFOExportTools(GeneralPlugin):
 				("check", "Normalize UFOs with ufonormalizer", NORMALIZE_KEY, True, 16),
 				("section", "Layers"),
 				("check", "Export backgrounds", BACKGROUNDS_KEY, True, 16),
+				("check", "Export backup layers", BACKUPS_KEY, False, 16),
 				("section", "Keep existing files"),
 			]
 			for name, default in KEEPABLE_FILES:

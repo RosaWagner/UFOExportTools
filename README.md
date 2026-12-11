@@ -63,6 +63,7 @@ Exports every master of the front font into the output folder (default: the fold
 | Designspace | Create designspace file | off |
 | Normalize | Normalize UFOs with ufonormalizer | on |
 | Layers | Export backgrounds | on |
+| Layers | Export backup layers | off |
 | Keep existing files | features.fea, metainfo.plist, fontinfo.plist | on |
 | | layercontents.plist, kerning.plist, groups.plist, lib.plist | off |
 | UFO parameters | Show Lib parameters… | — |
@@ -81,6 +82,7 @@ Sources and instances are sorted Upright first, then Italic, each by weight. Any
 
 **Export backgrounds:** unchecked leaves the backgrounds out of the UFOs (no `glyphs.public.background` layer): they are removed from the copy of the font that is exported. The glyphspackage keeps its backgrounds.
 
+**Export backup layers:** unchecked leaves out the backup layers Glyphs names with the date and time they were made (e.g. "Dec 11 25, 14:32"): they are removed from the copy of the font that is exported. Master, brace, bracket and colour layers, and backup layers you renamed (no time stamp in the name), are always exported. The Macro panel lists the layers that were left out. The glyphspackage keeps its backup layers.
 
 **Keep existing files:** checked files are written back exactly as they were before the export.
 
