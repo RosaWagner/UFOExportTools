@@ -681,6 +681,8 @@ def afterExport(paths, startTime, snapshot, fonts, masterByUFO=None):
 		log("FAILED to restore kept files\n%s" % traceback.format_exc())
 	if not setting(BACKGROUNDS_KEY, True):
 		try:
+			# backgrounds are removed from the export copy; this only catches an
+			# empty background layer Glyphs might still write
 			removeBackgroundLayers(ufos)
 		except Exception:
 			log("FAILED to leave out the background layers\n%s" % traceback.format_exc())
@@ -731,52 +733,37 @@ def _pythonSignature(imp):
 	return signature
 
 
-# DisableAllAutomaticBehaviour is only needed while UFOs are written (otherwise
-# Glyphs exports combining marks with width 0, among other automatic changes).
-# Kept in Font Info it also stops Glyphs from decomposing components of
-# non-exporting glyphs in normal OTF/TTF/variable exports, which then fail.
-# So the plugin switches it on for the UFO export only and restores Font Info.
+# The UFO export works on a copy of the font (suggested by Georg Seifert), so the
+# open font is never changed and nothing has to be reset afterwards:
+# - DisableAllAutomaticBehaviour on: otherwise Glyphs exports combining marks
+#   with width 0, among other automatic changes. Kept in the real Font Info it
+#   would stop Glyphs from decomposing components of non-exporting glyphs in
+#   normal OTF/TTF/variable exports, which then fail.
+# - Stale public.postscriptNames / public.glyphOrder removed from UFO.lib.
+# - "Export backgrounds" off: the layers' backgrounds removed before export.
 AUTOMATIC_PARAMETER = "DisableAllAutomaticBehaviour"
 
 
-def disableAutomaticTemporarily(font):
-	"""Sets DisableAllAutomaticBehaviour on font for a UFO export, unless it is
-	already on. Returns a function that restores Font Info as it was (and the
-	document's unsaved-changes state)."""
-	try:
-		existing = [p for p in font.customParameters if p.name == AUTOMATIC_PARAMETER]
-	except Exception:
-		return lambda: None
-	if any(p.active and p.value for p in existing):
-		return lambda: None
-	old = [(p.value, p.active) for p in existing]
-	doc, edited = None, None
-	try:
-		doc = font.parent
-		edited = bool(doc.isDocumentEdited())
-	except Exception:
-		doc = None
-	font.customParameters[AUTOMATIC_PARAMETER] = True
-	for p in font.customParameters:
+def exportCopy(font):
+	"""A copy of font, prepared for the UFO export (see above)."""
+	copy = font.copy()
+	copy.customParameters[AUTOMATIC_PARAMETER] = True
+	for p in copy.customParameters:
 		if p.name == AUTOMATIC_PARAMETER:
 			p.active = True
-
-	def restore():
-		try:
-			del font.customParameters[AUTOMATIC_PARAMETER]
-			if old:  # was there but off / inactive: put it back as it was
-				font.customParameters[AUTOMATIC_PARAMETER] = old[0][0]
-				for p in font.customParameters:
-					if p.name == AUTOMATIC_PARAMETER:
-						p.active = old[0][1]
-		except Exception:
-			log("could not restore %s in Font Info\n%s" % (AUTOMATIC_PARAMETER, traceback.format_exc()))
-		if doc is not None and edited is False:
-			try:
-				doc.updateChangeCount_(2)  # NSChangeCleared: the export changed nothing
-			except Exception:
-				pass
-	return restore
+	removed = removeStaleUFOLibKeys(copy)
+	if removed:
+		log("not exported from Font Info user data UFO.lib (old copy, Glyphs derives them): %s" % ", ".join(removed))
+	if not setting(BACKGROUNDS_KEY, True):
+		count = 0
+		for glyph in copy.glyphs:
+			for layer in glyph.layers:
+				background = layer.background
+				if background is not None and (len(background.shapes) or len(background.anchors)):
+					count += 1
+				layer.background = None
+		log("backgrounds left out (%d layers had one)" % count)
+	return copy
 
 
 def _makeWrapper(original):
@@ -792,28 +779,27 @@ def _makeWrapper(original):
 			_state.snapshot = {}
 			_state.fonts = []
 			_state.start = time.time()
-			_state.restoreAutomatic = None
-			if obj is not None and hasattr(obj, "masters"):
-				try:
-					_state.restoreAutomatic = disableAutomaticTemporarily(obj)
-				except Exception:
-					log(traceback.format_exc())
+		target = obj
+		if depth == 0 and obj is not None and hasattr(obj, "masters"):
+			try:
+				target = exportCopy(obj)  # Glyphs writes the prepared copy
+			except Exception:
+				log("could not prepare a copy of the font, exporting it as it is\n%s" % traceback.format_exc())
+				target = obj
 		_state.depth = depth + 1
 		path = _urlPath(url)
 		_state.paths.append(path)
-		if obj is not None and hasattr(obj, "masters") and obj not in _state.fonts:
-			_state.fonts.append(obj)
+		for f in (obj, target):  # the real font first: its masters get new parameters
+			if f is not None and hasattr(f, "masters") and f not in _state.fonts:
+				_state.fonts.append(f)
 		try:
 			snapshotKeptFiles(path, _state.snapshot, filesToKeep())
 		except Exception:
 			log("FAILED to read files to keep\n%s" % traceback.format_exc())
 		try:
-			result = original(self, obj, url, None)
+			result = original(self, target, url, None)
 		finally:
 			_state.depth -= 1
-			if _state.depth == 0 and getattr(_state, "restoreAutomatic", None):
-				restoreAutomatic, _state.restoreAutomatic = _state.restoreAutomatic, None
-				restoreAutomatic()
 		if not isinstance(result, tuple):
 			result = (result, None)
 		if _state.depth == 0:
@@ -1535,25 +1521,19 @@ def exportAllUFOs(font, folder):
 	_, names = ufoTargets(font, folder)
 	dsPath = designspaceFor(font, folder)
 	log("Export All UFOs: %s -> %s" % (os.path.basename(font.filepath or "Untitled"), folder))
-	removed = removeStaleUFOLibKeys(font)
-	if removed:
-		log("removed from Font Info user data UFO.lib (old copy, Glyphs derives them on export): %s" % ", ".join(removed))
 	snapshot, keep = {}, filesToKeep()
 	done, failed = [], []
-	masterByUFO = {}  # final UFO path -> the master it was written from
-	restoreAutomatic = disableAutomaticTemporarily(font)
-	try:
-		for index, master in enumerate(font.masters):
-			try:
-				ufo = exportMasterUFO(font, index, folder, names.get(index), snapshot, keep)
-				done.append(ufo)
-				masterByUFO[os.path.normpath(ufo)] = master
-				log("exported %s -> %s" % (master.name, os.path.basename(ufo)))
-			except Exception:
-				failed.append(master.name)
-				log("FAILED to export %s\n%s" % (master.name, traceback.format_exc()))
-	finally:
-		restoreAutomatic()
+	masterByUFO = {}  # final UFO path -> the (real) master it was written from
+	copy = exportCopy(font)
+	for index, master in enumerate(font.masters):
+		try:
+			ufo = exportMasterUFO(copy, index, folder, names.get(index), snapshot, keep)
+			done.append(ufo)
+			masterByUFO[os.path.normpath(ufo)] = master
+			log("exported %s -> %s" % (master.name, os.path.basename(ufo)))
+		except Exception:
+			failed.append(master.name)
+			log("FAILED to export %s\n%s" % (master.name, traceback.format_exc()))
 	if done:
 		afterExport(done, None, snapshot, [font], masterByUFO)
 		if setting(CREATE_DESIGNSPACE_KEY, False):

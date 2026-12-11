@@ -79,7 +79,8 @@ Exports every master of the front font into the output folder (default: the fold
 
 Sources and instances are sorted Upright first, then Italic, each by weight. Anything else in an existing designspace (rules, lib, layer sources…) is not kept. For a family split into an Upright and an Italic package, the other side's sources, instances, variable font and axis labels are kept from the existing file, and an `ital` axis (0 = Upright, 1 = Italic) is added once both sides are in it.
 
-**Export backgrounds:** unchecked leaves the background layer (`glyphs.public.background`) out of the UFOs and removes it from layercontents.plist. The glyphspackage keeps its backgrounds.
+**Export backgrounds:** unchecked leaves the backgrounds out of the UFOs (no `glyphs.public.background` layer): they are removed from the copy of the font that is exported. The glyphspackage keeps its backgrounds.
+
 
 **Keep existing files:** checked files are written back exactly as they were before the export.
 
@@ -97,7 +98,7 @@ The sortDescriptor is rebuilt from the glyph order, so the RoboFont font window 
 
 For UFOs that come back the way they went in:
 
-- **DisableAllAutomaticBehaviour** while writing UFOs. Without it, combining marks are exported with width 0. The plugin switches it on only for the UFO export (Export UFOs and *File > Export > UFO*) and then restores Font Info, so you don't need it in Font Info. Kept in Font Info, it stops Glyphs from decomposing components of non-exporting glyphs, and normal OTF/TTF/variable exports of such fonts fail.
+- **DisableAllAutomaticBehaviour** while writing UFOs. Without it, combining marks are exported with width 0. The plugin exports a copy of the font with it switched on (Export UFOs and *File > Export > UFO*), so your font is never changed and you don't need it in Font Info. Kept in Font Info, it stops Glyphs from decomposing components of non-exporting glyphs, and normal OTF/TTF/variable exports of such fonts fail.
 - **"Decompose smart stuff" off.** Otherwise Glyphs writes inherited anchors into every composite. Export UFOs always exports with it off; in *File > Export > UFO,* uncheck it yourself.
 
 ### Tips
